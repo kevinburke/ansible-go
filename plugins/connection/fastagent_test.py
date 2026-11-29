@@ -40,6 +40,7 @@ _MODULE_UTILS_DIR = os.path.abspath(os.path.join(_PLUGIN_DIR, "..", "module_util
 
 sys.path.insert(0, _MODULE_UTILS_DIR)
 import fastagent_client  # noqa: E402
+import rpc_relay  # noqa: E402
 
 for _pkg in (
     "ansible_collections",
@@ -52,6 +53,9 @@ for _pkg in (
 sys.modules[
     "ansible_collections.kevinburke.fastagent.plugins.module_utils.fastagent_client"
 ] = fastagent_client
+sys.modules[
+    "ansible_collections.kevinburke.fastagent.plugins.module_utils.rpc_relay"
+] = rpc_relay
 
 sys.path.insert(0, _PLUGIN_DIR)
 _FASTAGENT_IMPORT_ERROR = None
@@ -977,6 +981,42 @@ class TestConnectRetriesLocalSocketProbe(unittest.TestCase):
              mock.patch.object(fastagent_plugin.time_mod, "sleep"):
             with self.assertRaises(fastagent_plugin.AnsibleConnectionFailure):
                 conn._connect()
+
+
+@unittest.skipIf(_FASTAGENT_IMPORT_ERROR is not None, "ansible is required")
+class TestRPCRelayConnection(unittest.TestCase):
+    def test_startup_uses_setup_lock_and_verified_local_hello(self):
+        conn = _bare_connection()
+        options = {"host": "example.invalid", "remote_user": "deploy", "persistent_rpc": True}
+        conn.get_option = lambda key, *args, **kwargs: options.get(key)
+        with mock.patch.object(rpc_relay, "check_socket", side_effect=[
+                FileNotFoundError(), FileNotFoundError(), None]), \
+             mock.patch.object(rpc_relay, "launch") as launch, \
+             mock.patch.object(conn, "_try_local_socket", return_value=True) as probe, \
+             mock.patch.object(conn, "_local_socket_setup_lock", autospec=True,
+                               return_value=contextlib.nullcontext()) as lock:
+            conn._connect()
+        relay_path, backend_path, version = launch.call_args.args
+        self.assertIn(f"-{os.getppid()}-", relay_path)
+        self.assertEqual(version, fastagent_plugin.AGENT_VERSION)
+        lock.assert_called_once_with(relay_path, "example.invalid")
+        self.assertEqual(probe.call_args_list, [
+            mock.call(backend_path, "example.invalid"),
+            mock.call(relay_path, "example.invalid", verify=True),
+        ])
+
+    def test_existing_relay_needs_no_ssh_setup_or_new_process(self):
+        conn = _bare_connection()
+        options = {"host": "example.invalid", "remote_user": "deploy", "persistent_rpc": True}
+        conn.get_option = lambda key, *args, **kwargs: options.get(key)
+        with mock.patch.object(rpc_relay, "check_socket"), \
+             mock.patch.object(rpc_relay, "launch") as launch, \
+             mock.patch.object(conn, "_try_local_socket", return_value=True) as probe, \
+             mock.patch.object(conn, "_setup_local_socket") as setup:
+            conn._connect()
+        launch.assert_not_called()
+        setup.assert_not_called()
+        self.assertTrue(probe.call_args.kwargs["verify"])
 
 
 @unittest.skipIf(_FASTAGENT_IMPORT_ERROR is not None, "ansible is required")

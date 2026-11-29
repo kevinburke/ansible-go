@@ -130,7 +130,7 @@ class TestTarballContents(unittest.TestCase):
             self.assertIn(f"plugins/modules/{name}.py", self.members)
 
     def test_module_utils_present(self):
-        for name in ("fastagent_client", "builtin_action", "file_state"):
+        for name in ("fastagent_client", "builtin_action", "file_state", "rpc_relay"):
             self.assertIn(f"plugins/module_utils/{name}.py", self.members)
 
     def test_no_go_sources_leaked(self):
@@ -221,6 +221,7 @@ class TestInstalledCollection(unittest.TestCase):
         # Sanity-check that documented options are present.
         self.assertIn("download_url", result.stdout)
         self.assertIn("agent_path", result.stdout)
+        self.assertIn("persistent_rpc", result.stdout)
 
     def test_module_utils_importable(self):
         """Verify the collection-qualified import path resolves.
@@ -242,6 +243,9 @@ class TestInstalledCollection(unittest.TestCase):
             "import FastAgentClient, FastAgentError; "
             "assert FastAgentClient is not None; "
             "assert FastAgentError is not None; "
+            "from ansible_collections.kevinburke.fastagent"
+            ".plugins.module_utils.rpc_relay import launch; "
+            "assert callable(launch); "
             "print('ok')"
         )
         result = subprocess.run(
@@ -255,6 +259,13 @@ class TestInstalledCollection(unittest.TestCase):
             f"import failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
         self.assertEqual(result.stdout.strip(), "ok")
+
+    def test_rpc_relay_runs_as_an_installed_script(self):
+        script = os.path.join(self.collection_dir, "plugins", "module_utils", "rpc_relay.py")
+        result = subprocess.run([sys.executable, script, "--version"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "fastagent RPC relay 1")
 
     def test_systemd_and_slurp_action_routing(self):
         """Verify fastagent's systemd and slurp actions route and load correctly.

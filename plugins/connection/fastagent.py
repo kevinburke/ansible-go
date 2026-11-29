@@ -135,6 +135,18 @@ options:
         vars:
             - name: ansible_pipelining
             - name: ansible_ssh_pipelining
+    persistent_rpc:
+        description:
+            - Reuse one controller-side RPC channel across Ansible task workers.
+            - Requests for one connection identity are serialized. Failed requests are never replayed.
+            - The controller relay exits after 60 idle seconds; active requests have no added deadline.
+            - This experimental option is disabled by default.
+        type: bool
+        default: false
+        env:
+            - name: FASTAGENT_PERSISTENT_RPC
+        vars:
+            - name: fastagent_persistent_rpc
 """
 
 import base64
@@ -414,6 +426,7 @@ class Connection(ConnectionBase):
         # Arguments to _setup_local_socket for the current identity, kept
         # for _recover_deferred_hello.
         self._setup_args: tuple | None = None
+        self._rpc_enabled = False
 
     def set_become_plugin(self, plugin) -> None:
         """Attach Ansible's sudo plugin without its command wrap.
@@ -500,6 +513,7 @@ class Connection(ConnectionBase):
 
     def _connect(self) -> Connection:
         use_become = self._use_become
+        rpc_enabled = self.get_option("persistent_rpc")
 
         host = self.get_option("host")
         user = self.get_option("remote_user")
@@ -544,7 +558,8 @@ class Connection(ConnectionBase):
             )},
         }
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
-        if self._connected and getattr(self, "_socket_identity", None) == digest:
+        if (self._connected and getattr(self, "_socket_identity", None) == digest
+                and self._rpc_enabled == rpc_enabled):
             if self._agent_client is None or not self._agent_client.broken:
                 return self
             # An earlier request failed mid-stream (for example, the ssh -L
@@ -554,6 +569,7 @@ class Connection(ConnectionBase):
             display.vvv("FASTAGENT: RPC stream broke, reconnecting", host=host)
         self.close()
         self._socket_identity = digest
+        self._rpc_enabled = rpc_enabled
         mode = "root-" if use_become else ""
         remote_socket = f"/tmp/fastagent-{mode}{AGENT_VERSION}-{digest}.sock"
         local_socket = f"/tmp/fastagent-local-{os.getuid()}-{digest}.sock"
@@ -564,6 +580,10 @@ class Connection(ConnectionBase):
             display.warning(f"fastagent: using development build {AGENT_VERSION}")
 
         self._setup_args = (host, user, port, local_socket, remote_socket, wrap_with_sudo)
+
+        if rpc_enabled:
+            self._connect_rpc_relay(digest, local_socket, host)
+            return self
 
         # Fast path: try connecting to the local forwarding socket directly.
         # This is a local Unix socket connect (~1ms), no SSH involved. The
@@ -577,6 +597,39 @@ class Connection(ConnectionBase):
 
         self._setup_local_socket(*self._setup_args)
         return self
+
+    def _connect_rpc_relay(self, digest, local_socket, host):
+        from ansible_collections.kevinburke.fastagent.plugins.module_utils import rpc_relay
+
+        # Workers share the playbook parent's PID. Separate playbook processes
+        # must not serialize their long-running commands through one relay.
+        # The existing digest isolates SSH options, cwd, version and privilege.
+        relay_path = f"/tmp/fastagent-rpc1-{os.getuid()}-{os.getppid()}-{digest}.sock"
+
+        def connect():
+            try:
+                rpc_relay.check_socket(relay_path)
+            except FileNotFoundError:
+                return False
+            # Unlike the SSH forwarding socket, Hello here is answered locally
+            # from the verified backend channel. Do not defer it: a lost relay
+            # reply must never trigger the direct connection's recovery/replay.
+            return self._try_local_socket(relay_path, host, verify=True)
+
+        if connect():
+            return
+        with self._local_socket_setup_lock(relay_path, host):
+            if connect():
+                return
+            # Bootstrap/repair SSH exactly as the direct path does. No user
+            # request has been sent yet, so setup can safely establish a fresh
+            # channel. The child verifies its own channel before listening.
+            if not self._try_local_socket(local_socket, host):
+                self._setup_local_socket(*self._setup_args)
+            self.close()
+            rpc_relay.launch(relay_path, local_socket, AGENT_VERSION)
+            if not connect():
+                raise AnsibleConnectionFailure("fastagent: new RPC relay did not answer Hello")
 
     def _recover_deferred_hello(self):
         """Reconnect after the fast path's deferred Hello failed.
