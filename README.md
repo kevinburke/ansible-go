@@ -458,15 +458,58 @@ If an RPC response is lost or malformed, fastagent reports an unknown execution
 outcome and stops using that stream. It does not retry the submitted operation;
 check the remote state before retrying a mutation yourself.
 
-There is one exception. Each Ansible task opens a new connection to the local
-socket, and the Hello that proves the daemon is live goes out in the same
-write as the task's first request, which saves a round trip per task. If that
-Hello gets no answer, the socket may be stale (the daemon idle-timed out, or
-the host rebooted), and the connection sets up a new daemon and forwarder and
-sends the request again. The request carries a random token, and a daemon runs
-a given token at most once, so if the first copy did arrive, the second is
-refused and the task fails with an unknown execution outcome. A daemon also
-refuses every request on a connection whose Hello named another version.
+The default connection mode has one exception. Each Ansible task opens a new
+connection to the local socket, and the Hello that proves the daemon is live
+goes out in the same write as the task's first request, which saves a round
+trip per task. If that Hello gets no answer, the socket may be stale (the
+daemon idle-timed out, or the host rebooted), and the connection sets up a new
+daemon and forwarder and sends the request again. The request carries a random
+token, and a daemon runs a given token at most once, so if the first copy did
+arrive, the second is refused and the task fails with an unknown execution
+outcome. A daemon also refuses every request on a connection whose Hello named
+another version.
+
+### Experimental persistent RPC channel
+
+The SSH master already persists, but opening a new forwarded channel for each
+task still costs a network round trip. Enable the controller-local relay to
+reuse that channel across task workers:
+
+```bash
+FASTAGENT_PERSISTENT_RPC=true ansible-playbook site.yml
+```
+
+Alternatively, set `fastagent_persistent_rpc: true` in inventory. This is
+disabled by default. It requires only the updated collection; the remote Go
+agent and wire protocol are unchanged.
+
+One small Python process owns the verified channel for each playbook process
+and connection identity. Workers connect over a private local Unix socket;
+their Hello is answered locally from the relay's verified backend connection.
+The relay remaps request IDs and sends operations sequentially. It preserves
+Ansible task order and existing check/diff behavior, without adding service
+parallelism. Different hosts, SSH settings, and privileged/unprivileged
+connections remain separate. Per-task `become_user` still travels with Exec.
+Concurrent tasks sharing an identity queue behind each other, so a long
+operation can delay other tasks targeting the same host.
+
+The relay exits after 60 seconds without requests; an active or queued request
+prevents idle shutdown. It adds no execution deadline. A backend transport or
+protocol error stops the relay and fails its callers with an unknown execution
+outcome. It never reconnects and replays that operation. Later tasks may start
+a fresh relay; inspect remote state before retrying a failed mutation.
+
+Relay sockets live at `/tmp/fastagent-rpc1-<uid>-<parent-pid>-<identity>.sock`,
+with mode `0600`. Startup/backend failures are recorded beside them in `.log`;
+request contents are not logged. The socket is removed on normal exit. Keep
+the adjacent lock files in place while a playbook or relay may still be alive.
+
+In an alternating three-run comparison over a roughly 56 ms link, a workload
+of 100 unchanged template, file, stat, service-query, and controller tasks,
+plus five warmup tasks, took a median **16.94 s directly versus 12.39 s with
+the relay** (27% faster).
+This measures that workload, not a complete deployment; savings depend on task
+count, network latency, and how much time the remote operations take.
 
 ## Updating
 
