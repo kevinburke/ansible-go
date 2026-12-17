@@ -2,7 +2,18 @@
 
 All notable changes to fastagent are documented in this file.
 
-## Unreleased
+## 0.15.0 — December 17, 2026
+
+### New features
+
+- An opt-in persistent RPC channel, enabled with
+  `FASTAGENT_PERSISTENT_RPC=true` or `fastagent_persistent_rpc: true`. A
+  small controller-local relay owns one verified forwarded channel per
+  playbook process and connection identity, answers worker Hellos locally
+  and sends operations in order, saving a round trip per task (a 100-task
+  workload over a 56 ms link took 12.39 s instead of 16.94 s). It exits
+  after 60 idle seconds and never replays an operation whose outcome was
+  lost. The default connection and the wire protocol are unchanged.
 
 ### Bug fixes
 
