@@ -156,7 +156,10 @@ import hashlib
 import errno
 import json
 import os
+import select
 import shlex
+import shutil
+import signal
 import socket as socket_mod
 import stat
 import subprocess
@@ -172,6 +175,7 @@ from ansible_collections.kevinburke.fastagent.plugins.module_utils.fastagent_cli
     FastAgentClient,
     FastAgentError,
 )
+from ansible_collections.kevinburke.fastagent.plugins.module_utils import ssh_forwarders
 
 display = Display()
 
@@ -206,6 +210,14 @@ AGENT_VERSION = "0.14.0"
 # hitting the same host forever; a timeout is a loud, clear failure instead.
 _LOCAL_SOCKET_LOCK_TIMEOUT = 30.0
 _LOCAL_SOCKET_LOCK_POLL = 0.1
+
+# How long the end-to-end probe of a forwarder with no control socket waits
+# for the daemon's Hello. Silence is never treated as proof of death.
+_TUNNEL_PROBE_TIMEOUT = 2.0
+# How long a forwarder fastagent proved dead may take to exit on SIGTERM,
+# and how long its connections may take to close before it is preserved.
+_FORWARDER_EXIT_TIMEOUT = 5.0
+_FORWARDER_IDLE_WAIT = 1.0
 
 
 def _open_local_socket_lock(path: str) -> t.BinaryIO:
@@ -264,6 +276,31 @@ _REMOTE_FS_FULL_KIB = 1024
 # _remote_fs_diag_cmd). Chosen so it cannot be confused with df or log
 # output.
 _DIAG_MARKER = "==> fastagent-diag "
+
+
+def _refresh_tunnel_timestamps(local_socket: str) -> None:
+    """Keep /tmp's age-based cleanup away from a tunnel that is in use.
+
+    systemd-tmpfiles (`q /tmp ... 10d` on Debian) deletes files whose
+    timestamps are all older than the age, skipping sockets listed in
+    /proc/net/unix. OpenSSH binds its control socket under a temporary
+    name and links it into place, so `<local socket>.ctl` is never listed
+    and was deleted under live tunnels, after which fastagent could not
+    retire them (2026-12-16). macOS ages /tmp by access time and has no
+    such exception. Touching both paths on every connection keeps any
+    tunnel used within the cleanup age intact; one idle for longer is
+    replaced by _replace_unmanaged_forwarder. Missing paths are normal.
+    """
+    if os.utime not in os.supports_follow_symlinks:
+        return
+    for path in (local_socket, local_socket + ".ctl"):
+        try:
+            os.utime(path, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            # Not fatal: the replacement path still handles a lost .ctl.
+            display.warning(f"fastagent: cannot refresh timestamps on {path}: {e}")
 
 
 def _local_fs_hint(directory: str) -> str:
@@ -573,6 +610,7 @@ class Connection(ConnectionBase):
         mode = "root-" if use_become else ""
         remote_socket = f"/tmp/fastagent-{mode}{AGENT_VERSION}-{digest}.sock"
         local_socket = f"/tmp/fastagent-local-{os.getuid()}-{digest}.sock"
+        _refresh_tunnel_timestamps(local_socket)
 
         if "-dev." in AGENT_VERSION:
             # Stamped by scripts/dev-install.sh. Ansible prints a repeated
@@ -761,7 +799,7 @@ class Connection(ConnectionBase):
                 # Stop accepts while preserving any active channels. If
                 # retirement fails, surface that error too and keep the
                 # socket reachable, as on the normal replacement path.
-                self._retire_stale_forwarder(local_socket, host)
+                self._retire_stale_forwarder(local_socket, remote_socket, host)
                 raise
 
             # Now connect to the local socket. The local socket *file*
@@ -951,7 +989,7 @@ class Connection(ConnectionBase):
             )
         display.vvv(f"FASTAGENT: daemon started at {remote_socket}", host=host)
 
-    def _retire_stale_forwarder(self, local_socket: str, host: str) -> None:
+    def _retire_stale_forwarder(self, local_socket: str, remote_socket: str, host: str) -> None:
         """Stop our dedicated SSH master and let existing channels drain.
 
         OpenSSH's `-O stop` removes its control listener and, with -N,
@@ -959,29 +997,13 @@ class Connection(ConnectionBase):
         afterward prevents new clients reaching the retiring listener.
         Unlike SIGTERM, this preserves RPCs already using the tunnel.
         A failed retirement must never orphan a listener by unlinking it.
+        A forwarder without a control socket is handled by
+        _replace_unmanaged_forwarder.
         """
         control_socket = local_socket + ".ctl"
         if not os.path.lexists(control_socket):
-            # Upgrade path: an old -fN tunnel has no control socket. Never
-            # guess its PID or kill its clients. A refused connect proves
-            # the pathname has no listener; other failures prove nothing.
-            try:
-                with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as sock:
-                    sock.settimeout(2)
-                    sock.connect(local_socket)
-            except (FileNotFoundError, ConnectionRefusedError):
-                return
-            except OSError as e:
-                raise AnsibleConnectionFailure(
-                    f"fastagent: cannot inspect local listener {local_socket}: {e}; "
-                    "preserving socket and refusing to start a replacement tunnel"
-                ) from e
-            raise AnsibleConnectionFailure(
-                f"fastagent: unmanaged SSH listener at {local_socket}; preserving "
-                "socket and refusing to start a replacement tunnel. Retire the "
-                "legacy tunnel after its active tasks finish, then retry. "
-                "See README's SSH tunnel cleanup instructions."
-            )
+            self._replace_unmanaged_forwarder(local_socket, remote_socket, host)
+            return
 
         ssh_executable = self.get_option("ssh_executable") or "ssh"
         # -O never opens a new SSH connection. Ignore ssh_config so its
@@ -1010,6 +1032,172 @@ class Connection(ConnectionBase):
             )
         display.vvv("FASTAGENT: retiring local SSH forwarder; active RPCs may finish", host=host)
 
+    def _replace_unmanaged_forwarder(self, local_socket: str, remote_socket: str, host: str) -> None:
+        """Clear the way for a new tunnel when local_socket has no `.ctl`.
+
+        Two kinds of forwarder have no control socket: one started by a
+        plugin older than the `.ctl` sockets, and one whose `.ctl` was
+        deleted by /tmp's age-based cleanup (see
+        _refresh_tunnel_timestamps). Neither can be told to drain.
+
+        Returns when nothing listens at local_socket, or after stopping a
+        forwarder that is proven both dead and ours:
+          - a Hello through it is accepted and then closed or reset with no
+            reply, which is what OpenSSH does when the remote socket is
+            gone. Silence proves nothing: a slow link looks the same.
+          - exactly one process of this user, running ssh_executable with
+            `-N ... -L local_socket:remote_socket`, holds the listener the
+            pathname names now (socket diagnostics, not the PID file or
+            the name alone), and it has no open connection.
+        It is stopped with SIGTERM through a pidfd, so a reused PID is
+        never signalled. Anything short of that proof raises, naming the
+        process when one was found, and preserves the socket.
+        """
+        control_socket = local_socket + ".ctl"
+        outcome, detail = ssh_forwarders.probe(local_socket, AGENT_VERSION, _TUNNEL_PROBE_TIMEOUT)
+        if outcome in (ssh_forwarders.ABSENT, ssh_forwarders.REFUSED):
+            return
+        if outcome == ssh_forwarders.ALIVE:
+            raise AnsibleConnectionFailure(
+                f"fastagent: SSH listener at {local_socket} has no control socket "
+                f"{control_socket} but its daemon answers; preserving socket and "
+                "refusing to start a replacement tunnel. Retry; if this repeats, stop "
+                "that tunnel after its active tasks finish. See README's SSH tunnel "
+                "cleanup instructions."
+            )
+
+        forward = f"{local_socket}:{remote_socket}"
+        if outcome == ssh_forwarders.DEAD:
+            state = (f"is dead end to end ({detail}; nothing answers at {remote_socket}) "
+                     f"and has no control socket {control_socket}")
+        else:
+            state = (f"has no control socket {control_socket} and gave {detail}; it may "
+                     "be slow rather than dead, so fastagent will not stop it")
+        prefix = f"fastagent: SSH forwarder at {local_socket} {state}"
+        if not ssh_forwarders.supported():
+            raise AnsibleConnectionFailure(
+                f"{prefix}. This controller cannot identify its owner. Stop the ssh "
+                f"process started with -L {forward} (pgrep -f -- '-L {forward}') and retry."
+            )
+
+        def owners() -> list[dict]:
+            try:
+                return self._forwarder_owners(local_socket, remote_socket)
+            except (OSError, RuntimeError) as e:
+                raise AnsibleConnectionFailure(
+                    f"{prefix}. Cannot identify its owner: {e}. Stop the ssh process "
+                    f"started with -L {forward} (pgrep -f -- '-L {forward}') and retry."
+                ) from e
+
+        def vanished(pid: int) -> None:
+            # The owner exited or stopped holding the pathname while we
+            # looked. Go ahead only if nothing listens there any more.
+            if ssh_forwarders.probe(local_socket, AGENT_VERSION, _TUNNEL_PROBE_TIMEOUT)[0] in (
+                    ssh_forwarders.ABSENT, ssh_forwarders.REFUSED):
+                return
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Its owner, ssh pid {pid}, changed while fastagent was "
+                "checking it; preserving the socket. Retry.")
+
+        found = owners()
+        if not found:
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Preserving it: no ssh process of this user started with "
+                f"-N -L {forward} holds that listener. Find its owner with "
+                f"`ss -xlp src {local_socket}`, stop it, and retry."
+            )
+        if len(found) > 1:
+            pids = ", ".join(str(row["pid"]) for row in found)
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Preserving it: processes {pids} all hold that listener. "
+                "Stop them after their tasks finish, then retry."
+            )
+        row = found[0]
+        pid = row["pid"]
+        if outcome != ssh_forwarders.DEAD:
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Its owner is ssh pid {pid}. If no play is using it, stop "
+                f"it with `kill {pid}` and retry."
+            )
+        expected = self._ssh_executable_path()
+        if row["executable"] != expected:
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Preserving it: pid {pid} holds that listener but runs "
+                f"{row['executable']}, not {expected}. Stop it with `kill {pid}` if it "
+                "is the old tunnel, then retry."
+            )
+        deadline = time_mod.monotonic() + _FORWARDER_IDLE_WAIT
+        while row["active"]:
+            # Another fork's connect may be in flight through the dead
+            # forward; it closes at once. Anything longer is preserved.
+            if time_mod.monotonic() >= deadline:
+                raise AnsibleConnectionFailure(
+                    f"{prefix}. Preserving it: its owner, ssh pid {pid}, still has "
+                    f"{len(row['active'])} open Unix connection(s). Once no play uses "
+                    f"it, stop it with `kill {pid}` and retry."
+                )
+            time_mod.sleep(0.1)
+            row = next((r for r in owners() if r["pid"] == pid), None)
+            if row is None:
+                vanished(pid)
+                return
+        self._terminate_forwarder(row, prefix, owners, vanished, local_socket, remote_socket, host)
+
+    def _ssh_executable_path(self) -> str:
+        ssh_executable = self.get_option("ssh_executable") or "ssh"
+        return os.path.realpath(shutil.which(ssh_executable) or ssh_executable)
+
+    def _forwarder_owners(self, local_socket: str, remote_socket: str) -> list[dict]:
+        """Processes running our exact forward that hold local_socket's listener."""
+        rows = ssh_forwarders.scan(
+            lambda argv: ssh_forwarders.exact_forwarding_path(argv, local_socket, remote_socket))
+        return [row for row in rows if row["current"]]
+
+    def _terminate_forwarder(self, row: dict, prefix: str, owners, vanished,
+                             local_socket: str, remote_socket: str, host: str) -> None:
+        pid = row["pid"]
+        remedy = f"Stop it with `kill {pid}` and retry."
+        try:
+            pidfd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            vanished(pid)
+            return
+        except (AttributeError, OSError) as e:
+            raise AnsibleConnectionFailure(
+                f"{prefix}. Cannot pin its owner, ssh pid {pid}: {e}. {remedy}") from e
+        try:
+            # Recheck now that the pidfd pins this process: a PID reused
+            # before pidfd_open fails this check, and one reused after it
+            # makes the signal fail instead of reaching another process.
+            again = next((r for r in owners() if r["pid"] == pid), None)
+            if (again is None or again["active"]
+                    or again["executable"] != row["executable"]):
+                raise AnsibleConnectionFailure(
+                    f"{prefix}. Its owner, ssh pid {pid}, changed while fastagent was "
+                    f"checking it; preserving it. {remedy}")
+            display.warning(
+                f"fastagent: stopping SSH forwarder pid {pid} for {local_socket}: it has "
+                f"no control socket and nothing answers at {remote_socket}. "
+                "Starting a new tunnel.")
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except ProcessLookupError:
+                vanished(pid)
+                return
+            except (AttributeError, OSError) as e:
+                raise AnsibleConnectionFailure(
+                    f"{prefix}. Cannot signal its owner, ssh pid {pid}: {e}. {remedy}") from e
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            if not poller.poll(int(_FORWARDER_EXIT_TIMEOUT * 1000)):
+                raise AnsibleConnectionFailure(
+                    f"{prefix}. Its owner, ssh pid {pid}, did not exit within "
+                    f"{_FORWARDER_EXIT_TIMEOUT:g}s of SIGTERM. Stop it with "
+                    f"`kill -KILL {pid}` and retry.")
+        finally:
+            os.close(pidfd)
+        display.vvv(f"FASTAGENT: stopped dead SSH forwarder pid {pid}", host=host)
+
     def _ensure_ssh_forwarding(
         self,
         host: str,
@@ -1022,7 +1210,7 @@ class Connection(ConnectionBase):
         # Retirement runs under the setup lock. A successful stop drains
         # active channels; removing the pathname prevents new connections
         # to the old listener. On failure leave it reachable and report it.
-        self._retire_stale_forwarder(local_socket, host)
+        self._retire_stale_forwarder(local_socket, remote_socket, host)
         if os.path.exists(local_socket):
             os.remove(local_socket)
 

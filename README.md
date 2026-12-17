@@ -430,14 +430,39 @@ connections finish. Active RPCs retain their existing streams. Cleanup uses
 OpenSSH itself and does not require `lsof`. A failed control request is a visible
 connection error: fastagent preserves the socket and refuses to replace it.
 
-Tunnels started by older plugins have no `.ctl` socket. A healthy legacy tunnel
-is still reused. If it fails its Hello but still accepts local connections,
-fastagent reports an unmanaged listener and preserves it; retire that tunnel
-only after active tasks finish. A dead legacy socket (connect returns ENOENT or
-ECONNREFUSED) can be replaced safely. A stale `.ctl` file whose master cannot
-answer must also be inspected before removing it.
+A tunnel can also be missing its `.ctl` socket: one started by an older
+plugin never had one, and systemd-tmpfiles' age-based cleanup of `/tmp`
+(`q /tmp ... 10d` on Debian) deletes it. Cleanup skips sockets listed in
+`/proc/net/unix`, but OpenSSH binds its control socket under a temporary name
+and links it into place, so `.ctl` is never listed. The `-L` listener is
+bound in place and survives. Every fastagent connection therefore refreshes
+the timestamps of its forwarding and control sockets, so a tunnel in use
+keeps its `.ctl`.
 
-On Linux, audit accumulated legacy tunnels with:
+A tunnel idle for longer than the cleanup age loses it, and by then its
+remote daemon has idled out. Its listener still accepts local connections,
+and OpenSSH closes or resets each one when the remote socket refuses it. So
+when a tunnel without `.ctl` fails its Hello, fastagent probes it end to end:
+
+- Nothing listens (ENOENT or ECONNREFUSED): it is replaced.
+- The daemon answers: the tunnel is preserved and the connection fails.
+- Accepted, then closed or reset before any reply: the tunnel is dead. On
+  Linux, fastagent stops it and starts a replacement, but only when exactly
+  one process of this user, running the configured `ssh_executable` with
+  `-N ... -L <local socket>:<remote socket>`, holds the listener the pathname
+  names now (matched by socket diagnostics), and that process has no
+  connected Unix sockets. It is sent SIGTERM through a pidfd, so a reused PID
+  is never signalled, and the play prints a warning naming it.
+- No answer within two seconds: a slow link looks the same as a dead one,
+  so nothing is stopped.
+
+Whenever fastagent cannot prove a tunnel dead and its own, the connection
+fails with the forwarder's PID, when it found one, and the command to stop
+it. On other platforms it names the `-L` argument to look for. A stale
+`.ctl` file whose master cannot answer must also be inspected before
+removing it.
+
+On Linux, audit accumulated tunnels with:
 
 ```bash
 python3 scripts/audit-ssh-tunnels.py
@@ -445,14 +470,18 @@ python3 scripts/audit-ssh-tunnels.py
 
 The audit reads `/proc`, checks executable, user, forwarding arguments, and
 socket ownership, then uses Linux socket diagnostics to match each listener's
-filesystem inode to the socket pathname. It marks only unreachable listeners
-with no connected Unix sockets as cleanup candidates. Keep every reachable or active tunnel,
-even when several processes list the same pathname. A socket's filesystem inode
-is not the kernel socket inode, and PPID 1 is normal for `ssh -f`.
-The audit never signals processes or removes files. Before stopping a candidate,
-recheck its identity and open sockets; use a pidfd to avoid signalling a reused
-PID. Pause playbooks for any legacy listener you deliberately retire during
-migration. Never use a broad `pkill ssh` or unlink a socket to fix duplicates.
+filesystem inode to the socket pathname. It then sends one Hello through each
+listener the pathname still names, the same end-to-end probe as above. A
+listener that is accepted and then reset is `candidate: dead end to end`;
+unreachable duplicates with no connected Unix sockets are
+`candidate: unreachable and idle`. Keep every live or active tunnel, and any
+whose probe was inconclusive, even when several processes list the same
+pathname. `(no .ctl)` marks tunnels fastagent cannot ask to drain. A
+socket's filesystem inode is not the kernel socket inode, and PPID 1 is
+normal for `ssh -f`. The audit never signals processes or removes files.
+Before stopping a candidate, recheck its identity and open sockets; use a
+pidfd to avoid signalling a reused PID. Never use a broad `pkill ssh` or
+unlink a socket to fix duplicates.
 
 If an RPC response is lost or malformed, fastagent reports an unknown execution
 outcome and stops using that stream. It does not retry the submitted operation;

@@ -2,6 +2,28 @@
 
 All notable changes to fastagent are documented in this file.
 
+## Unreleased
+
+### Bug fixes
+
+- A tunnel whose `.ctl` control socket had been deleted no longer blocks
+  every later connection with "unmanaged SSH listener ... refusing to start
+  a replacement tunnel". systemd-tmpfiles' 10-day `/tmp` cleanup deletes
+  `.ctl` because OpenSSH binds it under a temporary name, so the cleanup's
+  in-use check never sees it; the `-L` listener survives. Once the remote
+  daemon idled out, the listener accepted each connection and reset it, and
+  fastagent counted "accepts a connection" as a live tunnel. It now probes
+  such a tunnel end to end. One that is accepted and then reset, and whose
+  owner is proven to be this user's `ssh -N -L <local>:<remote>` holding the
+  listener at that pathname with no open connections, is stopped through a
+  pidfd and replaced, with a warning naming the PID. Anything short of that
+  proof fails with the PID and the command to stop it.
+- Every connection now refreshes the timestamps of its forwarding and
+  control sockets, so age-based `/tmp` cleanup leaves a tunnel in use alone.
+- `scripts/audit-ssh-tunnels.py` sends one Hello through each reachable
+  listener and reports a dead one as `candidate: dead end to end` instead of
+  `preserve: reachable`, and marks tunnels with no `.ctl`.
+
 ## 0.14.0 — November 24, 2026
 
 - Systemd service operations now lazily open a persistent D-Bus session shared

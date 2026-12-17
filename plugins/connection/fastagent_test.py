@@ -41,6 +41,7 @@ _MODULE_UTILS_DIR = os.path.abspath(os.path.join(_PLUGIN_DIR, "..", "module_util
 sys.path.insert(0, _MODULE_UTILS_DIR)
 import fastagent_client  # noqa: E402
 import rpc_relay  # noqa: E402
+import ssh_forwarders  # noqa: E402
 
 for _pkg in (
     "ansible_collections",
@@ -56,6 +57,10 @@ sys.modules[
 sys.modules[
     "ansible_collections.kevinburke.fastagent.plugins.module_utils.rpc_relay"
 ] = rpc_relay
+sys.modules[
+    "ansible_collections.kevinburke.fastagent.plugins.module_utils.ssh_forwarders"
+] = ssh_forwarders
+sys.modules["ansible_collections.kevinburke.fastagent.plugins.module_utils"].ssh_forwarders = ssh_forwarders
 
 sys.path.insert(0, _PLUGIN_DIR)
 _FASTAGENT_IMPORT_ERROR = None
@@ -1076,7 +1081,7 @@ class TestBootstrapSshReuse(unittest.TestCase):
                  mock.patch.object(conn, "_retire_stale_forwarder") as retire:
                 with self.assertRaisesRegex(RuntimeError, "bootstrap failed"):
                     conn._setup_local_socket("host", None, None, local, "/tmp/remote.sock", False)
-            retire.assert_called_once_with(local, "host")
+            retire.assert_called_once_with(local, "/tmp/remote.sock", "host")
             self.assertEqual(conn._build_ssh_command("host", None, None, ""), ordinary_command)
 
     def test_missing_master_cannot_silently_open_another_ssh_connection(self):
@@ -1449,7 +1454,7 @@ class TestRetireStaleForwarder(unittest.TestCase):
         with mock.patch.object(fastagent_plugin.os.path, "lexists", return_value=True), \
              mock.patch.object(fastagent_plugin.subprocess, "run", return_value=completed) as run, \
              mock.patch.object(fastagent_plugin.os, "kill") as kill:
-            conn._retire_stale_forwarder("/tmp/local.sock", "host")
+            conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
         self.assertEqual(run.call_args.args[0],
                          ["ssh", "-F", "none", "-S", "/tmp/local.sock.ctl", "-O", "stop", "host"])
         kill.assert_not_called()
@@ -1466,32 +1471,52 @@ class TestRetireStaleForwarder(unittest.TestCase):
                     else:
                         run.return_value = outcome
                     with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure, "preserving"):
-                        conn._retire_stale_forwarder("/tmp/local.sock", "host")
+                        conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
 
     def test_live_legacy_listener_is_preserved(self):
         conn = self._conn()
         with mock.patch.object(fastagent_plugin.os.path, "lexists", return_value=False), \
-             mock.patch.object(fastagent_plugin.socket_mod, "socket") as socket:
-            with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure, "unmanaged.*preserving"):
-                conn._retire_stale_forwarder("/tmp/local.sock", "host")
-        socket.return_value.__enter__.return_value.connect.assert_called_once_with("/tmp/local.sock")
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "probe",
+                               return_value=(fastagent_plugin.ssh_forwarders.ALIVE, "daemon answered")) as probe, \
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "scan") as scan:
+            with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure, "daemon answers; preserving"):
+                conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
+        self.assertEqual(probe.call_args.args[0], "/tmp/local.sock")
+        scan.assert_not_called()
 
     def test_dead_legacy_socket_and_absent_socket_allow_setup(self):
-        for error in (ConnectionRefusedError(), FileNotFoundError()):
-            with self.subTest(error=error):
+        for outcome in (fastagent_plugin.ssh_forwarders.REFUSED, fastagent_plugin.ssh_forwarders.ABSENT):
+            with self.subTest(outcome=outcome):
                 conn = self._conn()
                 with mock.patch.object(fastagent_plugin.os.path, "lexists", return_value=False), \
-                     mock.patch.object(fastagent_plugin.socket_mod, "socket") as socket:
-                    socket.return_value.__enter__.return_value.connect.side_effect = error
-                    conn._retire_stale_forwarder("/tmp/local.sock", "host")
+                     mock.patch.object(fastagent_plugin.ssh_forwarders, "probe", return_value=(outcome, "")), \
+                     mock.patch.object(fastagent_plugin.ssh_forwarders, "scan") as scan:
+                    conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
+                scan.assert_not_called()
 
-    def test_permission_error_is_not_mistaken_for_dead_listener(self):
+    def test_inconclusive_probe_is_not_mistaken_for_dead_listener(self):
         conn = self._conn()
         with mock.patch.object(fastagent_plugin.os.path, "lexists", return_value=False), \
-             mock.patch.object(fastagent_plugin.socket_mod, "socket") as socket:
-            socket.return_value.__enter__.return_value.connect.side_effect = PermissionError("denied")
-            with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure, "cannot inspect.*preserving"):
-                conn._retire_stale_forwarder("/tmp/local.sock", "host")
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "probe", return_value=(
+                 fastagent_plugin.ssh_forwarders.UNKNOWN, "connect failed: denied")), \
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "supported", return_value=True), \
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "scan", return_value=[]), \
+             mock.patch.object(fastagent_plugin.os, "pidfd_open") as pidfd_open:
+            with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure,
+                                        "connect failed: denied.*will not stop it"):
+                conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
+        pidfd_open.assert_not_called()
+
+    def test_dead_forwarder_without_proc_names_the_forward(self):
+        conn = self._conn()
+        with mock.patch.object(fastagent_plugin.os.path, "lexists", return_value=False), \
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "probe", return_value=(
+                 fastagent_plugin.ssh_forwarders.DEAD, "connection accepted, then closed")), \
+             mock.patch.object(fastagent_plugin.ssh_forwarders, "supported", return_value=False):
+            with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure,
+                                        "dead end to end.*cannot identify its owner.*"
+                                        "pgrep -f -- '-L /tmp/local.sock:/tmp/remote.sock'"):
+                conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
 
     def test_unsafe_control_socket_is_preserved(self):
         for mode, uid in ((stat_module.S_IFLNK | 0o600, os.getuid()),
@@ -1503,7 +1528,7 @@ class TestRetireStaleForwarder(unittest.TestCase):
                      mock.patch.object(fastagent_plugin.os, "lstat", return_value=types.SimpleNamespace(st_mode=mode, st_uid=uid)), \
                      mock.patch.object(fastagent_plugin.subprocess, "run") as run:
                     with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure, "unsafe.*preserving"):
-                        conn._retire_stale_forwarder("/tmp/local.sock", "host")
+                        conn._retire_stale_forwarder("/tmp/local.sock", "/tmp/remote.sock", "host")
                 run.assert_not_called()
 
 
@@ -1532,7 +1557,7 @@ class TestEnsureSshForwardingRetiresStaleForwarder(unittest.TestCase):
                 "serval", "kevin", None, local_socket,
                 "/tmp/fastagent-root-0.0.0.sock")
 
-        retire.assert_called_once_with(local_socket, "serval")
+        retire.assert_called_once_with(local_socket, "/tmp/fastagent-root-0.0.0.sock", "serval")
         mock_remove.assert_called_once_with(local_socket)
 
     def test_tunnel_has_its_own_master_even_with_shared_ssh_args(self):
@@ -1604,7 +1629,7 @@ class TestSshTunnelLifecycle(unittest.TestCase):
                 self.assertEqual(len(set(connections)), 1, connections)
             finally:
                 if os.path.exists(local + ".ctl"):
-                    conn._retire_stale_forwarder(local, host)
+                    conn._retire_stale_forwarder(local, directory + "/missing.sock", host)
 
     def test_replacement_drains_active_stream_and_reaps_idle_master(self):
         host = os.environ["FASTAGENT_TEST_TUNNEL_HOST"]
@@ -1695,7 +1720,7 @@ with tempfile.TemporaryDirectory(prefix="fa-echo-", dir="/tmp") as directory:
                     for stream, _ in streams:
                         stream.close()
                     if os.path.exists(local + ".ctl"):
-                        conn._retire_stale_forwarder(local, host)
+                        conn._retire_stale_forwarder(local, remote, host)
         finally:
             # These PIDs came from this test's private control socket.
             # Clean up even if an assertion failed partway through setup.
@@ -2147,3 +2172,173 @@ class TestLocalFilesystemDiagnostics(unittest.TestCase):
                     "/tmp/fastagent-root-0.0.0.sock",
                 )
         self.assertIn("Local /tmp has", str(ctx.exception))
+
+
+# A stand-in for `ssh -f -N -L local:remote`, run by the Python interpreter
+# under argv[0] "ssh" so /proc shows the forwarding arguments. Its listener
+# is held by this process, as ssh's is. `reset` accepts each connection and
+# closes it at once, which is what OpenSSH does when the remote socket is
+# gone; `hang` accepts and never answers; `active` also holds a connected
+# Unix stream, standing for a forwarded channel still in use.
+_FAKE_FORWARDER = r'''
+import socket, sys, time
+mode = sys.argv[1]
+path = sys.argv[sys.argv.index("-L") + 1].split(":", 1)[0]
+held = []
+if mode == "active":
+    held.extend(socket.socketpair())
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    server.bind(path)
+    server.listen()
+    print("ready", flush=True)
+    while True:
+        conn, _ = server.accept()
+        if mode == "hang":
+            held.append(conn)
+        else:
+            conn.close()
+'''
+
+
+def _start_fake_forwarder(test, mode, local, forward):
+    proc = subprocess.Popen(
+        ["ssh", "-c", _FAKE_FORWARDER, mode,
+         "-o", "ControlMaster=yes", "-o", "ControlPersist=no",
+         "-S", local + ".ctl", "-f", "-N", "-L", forward, "host"],
+        executable=sys.executable, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    )
+
+    def stop():
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        proc.stdout.close()
+
+    test.addCleanup(stop)
+    test.assertTrue(select.select([proc.stdout], [], [], 10)[0], "fake forwarder did not start")
+    test.assertEqual(proc.stdout.readline(), b"ready\n")
+    return proc
+
+
+@unittest.skipIf(
+    _FASTAGENT_IMPORT_ERROR is not None,
+    "ansible is required to run connection plugin tests",
+)
+@unittest.skipUnless(sys.platform.startswith("linux"), "forwarder ownership is read from Linux /proc")
+class TestDeadForwarderWithoutControlSocket(unittest.TestCase):
+    """A forwarder whose .ctl was removed and whose remote socket is gone.
+
+    systemd-tmpfiles ages out the `.ctl` path after 10 days: OpenSSH binds
+    the control socket under a temporary name and links it into place, so
+    /proc/net/unix never lists `.ctl` and the cleanup's in-use check misses
+    it. The `-L` listener is bound in place and survives. Once the remote
+    daemon idles out, that listener accepts each connection and resets it.
+    Before this fix the plugin read "accepts a connection" as a live legacy
+    tunnel and refused every replacement (dev, 2026-12-16 and 12-17).
+    """
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="fa-dead-")
+        self.addCleanup(directory.cleanup)
+        self.local = directory.name + "/local.sock"
+        self.remote = "/tmp/fastagent-root-0.0.0-" + "a" * 32 + ".sock"
+        self.conn = _bare_connection()
+        # The fake forwarder runs from the Python interpreter, so it is
+        # the "ssh" executable the plugin must find behind the listener.
+        self.conn.get_option = lambda key: sys.executable if key == "ssh_executable" else None
+        self.replacements = []
+
+    def _fake_ssh_start(self, cmd, **kwargs):
+        # Stand in for the replacement `ssh -f -N -L`: bind the new
+        # listener and control socket, and record the command.
+        self.assertIn("-L", cmd)
+        self.replacements.append(cmd)
+        listener = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(self.local)
+        listener.listen()
+        open(self.local + ".ctl", "w").close()
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    def _ensure_forwarding(self):
+        with mock.patch.object(fastagent_plugin.subprocess, "run", side_effect=self._fake_ssh_start):
+            self.conn._ensure_ssh_forwarding("host", None, None, self.local, self.remote)
+
+    def test_dead_forwarder_is_stopped_and_replaced(self):
+        old = _start_fake_forwarder(self, "reset", self.local, f"{self.local}:{self.remote}")
+        self._ensure_forwarding()
+        self.assertEqual(old.wait(timeout=10), -signal.SIGTERM)
+        self.assertEqual(len(self.replacements), 1)
+
+    def test_forwarder_for_another_remote_socket_is_never_signalled(self):
+        old = _start_fake_forwarder(self, "reset", self.local, f"{self.local}:/tmp/another.sock")
+        with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure,
+                                    "dead end to end.*no ssh process"):
+            self._ensure_forwarding()
+        self.assertIsNone(old.poll())
+        self.assertEqual(self.replacements, [])
+
+    def test_forwarder_with_an_active_channel_is_preserved(self):
+        old = _start_fake_forwarder(self, "active", self.local, f"{self.local}:{self.remote}")
+        with self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure,
+                                    rf"pid {old.pid}\b.*connection.*kill {old.pid}"):
+            self._ensure_forwarding()
+        self.assertIsNone(old.poll())
+        self.assertEqual(self.replacements, [])
+
+    def test_unanswered_probe_is_not_proof_of_death(self):
+        # A slow or partitioned link accepts and then says nothing. Only a
+        # reset or EOF proves the far end is gone.
+        old = _start_fake_forwarder(self, "hang", self.local, f"{self.local}:{self.remote}")
+        with mock.patch.object(fastagent_plugin, "_TUNNEL_PROBE_TIMEOUT", 0.2), \
+             self.assertRaisesRegex(fastagent_plugin.AnsibleConnectionFailure,
+                                    rf"no answer.*pid {old.pid}.*kill {old.pid}"):
+            self._ensure_forwarding()
+        self.assertIsNone(old.poll())
+        self.assertEqual(self.replacements, [])
+
+
+@unittest.skipIf(
+    _FASTAGENT_IMPORT_ERROR is not None,
+    "ansible is required to run connection plugin tests",
+)
+class TestTunnelTimestampsStayFresh(unittest.TestCase):
+    """Every connection touches the tunnel's sockets so /tmp cleanup skips them."""
+
+    def test_refresh_updates_both_sockets_and_tolerates_missing_ones(self):
+        with tempfile.TemporaryDirectory(prefix="fa-touch-") as directory:
+            local = directory + "/local.sock"
+            stale = time.time() - 30 * 86400
+            for path in (local, local + ".ctl"):
+                with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as sock:
+                    sock.bind(path)
+                os.utime(path, (stale, stale))
+            fastagent_plugin._refresh_tunnel_timestamps(local)
+            for path in (local, local + ".ctl"):
+                info = os.lstat(path)
+                self.assertGreater(info.st_mtime, time.time() - 60, path)
+                self.assertGreater(info.st_atime, time.time() - 60, path)
+            os.remove(local + ".ctl")
+            os.remove(local)
+            fastagent_plugin._refresh_tunnel_timestamps(local)  # must not raise
+
+    def test_refresh_never_follows_a_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="fa-touch-") as directory:
+            target = directory + "/target"
+            open(target, "w").close()
+            stale = time.time() - 30 * 86400
+            os.utime(target, (stale, stale))
+            local = directory + "/local.sock"
+            os.symlink(target, local + ".ctl")
+            fastagent_plugin._refresh_tunnel_timestamps(local)
+            self.assertLess(os.stat(target).st_mtime, time.time() - 86400)
+
+    def test_every_connect_refreshes_its_tunnel(self):
+        conn = _bare_connection()
+        conn.get_option = lambda key, *a, **kw: {"host": "serval", "remote_user": "deploy"}.get(key)
+        with mock.patch.object(fastagent_plugin, "_refresh_tunnel_timestamps") as refresh, \
+             mock.patch.object(conn, "_try_local_socket", return_value=True):
+            conn._connect()
+        refresh.assert_called_once()
+        self.assertRegex(refresh.call_args.args[0], r"^/tmp/fastagent-local-\d+-[0-9a-f]{32}\.sock$")
